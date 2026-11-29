@@ -3,6 +3,7 @@ package com.stymphiketreehighlighter;
 import com.google.inject.Provides;
 import java.awt.event.KeyEvent;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -35,10 +36,12 @@ import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.NpcDespawned;
 import net.runelite.api.events.NpcSpawned;
 import net.runelite.api.events.StatChanged;
+import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.gameval.AnimationID;
 import net.runelite.api.gameval.NpcID;
 import net.runelite.api.gameval.ObjectID;
 import net.runelite.api.gameval.VarPlayerID;
+import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
@@ -76,6 +79,15 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
             ObjectID.HUNTING_STYMPHIKE_TREE_4,
             ObjectID.HUNTING_STYMPHIKE_TREE_LETVEK,
             ObjectID.HUNTING_STYMPHIKE_TREE_NO_LETVEK
+    );
+
+    /** Varbits that switch each Stymphike tree between its letvek (baited) and empty appearance. */
+    private static final Set<Integer> TREE_STATUS_VARBITS = Set.of(
+            VarbitID.HUNTING_STYMPHIKE_TRAP_STATUS_0,
+            VarbitID.HUNTING_STYMPHIKE_TRAP_STATUS_1,
+            VarbitID.HUNTING_STYMPHIKE_TRAP_STATUS_2,
+            VarbitID.HUNTING_STYMPHIKE_TRAP_STATUS_3,
+            VarbitID.HUNTING_STYMPHIKE_TRAP_STATUS_4
     );
 
     /** Stymphike hiding bush and its variants. */
@@ -161,6 +173,13 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
 
     /** Trees that are currently baited, oldest bait first. */
     private final Set<WorldPoint> baitedTrees = new LinkedHashSet<>();
+
+    /**
+     * Trees last seen showing a letvek. A tree newly showing one has just been baited, even if the
+     * bait chat message was missed; only the change counts, so a speared tree still showing its
+     * letvek for a moment isn't marked baited again.
+     */
+    private final Set<WorldPoint> letvekTrees = new HashSet<>();
 
     /** Tree the player clicked Bait on, waiting for the game to confirm the bait is in. */
     private WorldPoint pendingBaitTree;
@@ -418,6 +437,7 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
         trees.clear();
         hideBushes.clear();
         baitedTrees.clear();
+        letvekTrees.clear();
         pendingBaitTree = null;
         activeTree = null;
         hideBush = null;
@@ -455,6 +475,7 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
             // The scene is being rebuilt; objects will be re-sent through GameObjectSpawned
             trees.clear();
             hideBushes.clear();
+            letvekTrees.clear();
         }
     }
 
@@ -464,12 +485,65 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
         GameObject obj = event.getGameObject();
         if (isTree(obj))
         {
-            trees.put(obj.getWorldLocation(), obj);
+            addTree(obj);
         }
         else if (isHideBush(obj))
         {
             hideBushes.put(obj.getWorldLocation(), obj);
         }
+    }
+
+    /** Tracks a tree, noting whether it already shows a letvek (that doesn't count as a new bait). */
+    private void addTree(GameObject obj)
+    {
+        WorldPoint wp = obj.getWorldLocation();
+        trees.put(wp, obj);
+        if (hasLetvek(obj))
+        {
+            letvekTrees.add(wp);
+        }
+        else
+        {
+            letvekTrees.remove(wp);
+        }
+    }
+
+    @Subscribe
+    public void onVarbitChanged(VarbitChanged event)
+    {
+        if (!TREE_STATUS_VARBITS.contains(event.getVarbitId()))
+        {
+            return;
+        }
+
+        // A tree's letvek state changed: any tree that has just started showing a letvek was baited
+        for (Map.Entry<WorldPoint, GameObject> tree : trees.entrySet())
+        {
+            WorldPoint wp = tree.getKey();
+            boolean letvek = hasLetvek(tree.getValue());
+            boolean hadLetvek = letvek ? !letvekTrees.add(wp) : !letvekTrees.remove(wp);
+            if (letvek && !hadLetvek && !baitedTrees.contains(wp))
+            {
+                log.debug("Tree at {} now shows a letvek (varbit {} = {})", wp, event.getVarbitId(), event.getValue());
+                markBaited(wp);
+            }
+        }
+    }
+
+    /** True if the tree currently shows a letvek, i.e. the player's bait is in it. */
+    private boolean hasLetvek(GameObject obj)
+    {
+        if (obj.getId() == ObjectID.HUNTING_STYMPHIKE_TREE_LETVEK)
+        {
+            return true;
+        }
+        ObjectComposition comp = client.getObjectDefinition(obj.getId());
+        if (comp == null || comp.getImpostorIds() == null)
+        {
+            return false;
+        }
+        ObjectComposition impostor = comp.getImpostor();
+        return impostor != null && impostor.getId() == ObjectID.HUNTING_STYMPHIKE_TREE_LETVEK;
     }
 
     @Subscribe
@@ -537,14 +611,19 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
         String msg = Text.removeTags(event.getMessage()).toLowerCase();
         if (msg.startsWith(BAITED_MESSAGE))
         {
-            // Bait is actually in: tree loses its highlight and the bushes light up
-            baitedTrees.add(pendingBaitTree);
-            activeTree = pendingBaitTree;
-            pendingBaitTree = null;
-            leftBush = false;
-            stopHiding();
-            log.debug("Stymphike tree baited at {}", activeTree);
+            markBaited(pendingBaitTree);
         }
+    }
+
+    /** Bait is actually in: tree loses its highlight and the bushes light up. */
+    private void markBaited(WorldPoint tree)
+    {
+        baitedTrees.add(tree);
+        activeTree = tree;
+        pendingBaitTree = null;
+        leftBush = false;
+        stopHiding();
+        log.debug("Stymphike tree baited at {}", tree);
     }
 
     @Subscribe
@@ -953,7 +1032,7 @@ public class StymphikeTreeHighlighterPlugin extends Plugin implements KeyListene
                 {
                     if (isTree(obj))
                     {
-                        trees.put(obj.getWorldLocation(), obj);
+                        addTree(obj);
                     }
                     else if (isHideBush(obj))
                     {
